@@ -33,13 +33,14 @@ import (
 var version = "dev"
 
 type app struct {
-	token    [32]byte
-	power    bool
-	slots    chan struct{}
-	mutation sync.Mutex
-	unit     string
-	scanMu   sync.Mutex
-	lastScan time.Time
+	token       [32]byte
+	power       bool
+	slots       chan struct{}
+	mutation    sync.Mutex
+	unit        string
+	cpuSampleMu sync.Mutex // at most one on-demand process CPU window
+	scanMu      sync.Mutex
+	lastScan    time.Time
 	// jobs is nil unless -allow-exec is set and the jobs directory is usable.
 	jobs       *jobRunner
 	execReason string
@@ -213,6 +214,10 @@ func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case p == "/api/v1/system" && r.Method == "GET":
 		a.system(w, r)
+	case p == "/api/v1/system/history" && r.Method == "GET":
+		a.history(w)
+	case strings.HasPrefix(p, "/api/v1/processes/") && strings.HasSuffix(p, "/details") && r.Method == "GET":
+		a.processDetails(w, r)
 	case p == "/api/v1/processes" && r.Method == "GET":
 		a.processes(w, r)
 	case strings.HasPrefix(p, "/api/v1/processes/") && strings.HasSuffix(p, "/signal") && r.Method == "POST":
@@ -259,7 +264,6 @@ func decodeLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) boo
 	}
 	return true
 }
-func number(s string) uint64  { n, _ := strconv.ParseUint(s, 10, 64); return n }
 func file(path string) string { b, _ := os.ReadFile(path); return string(b) }
 func uptime() float64 {
 	f := strings.Fields(file("/proc/uptime"))
@@ -273,17 +277,29 @@ func systemd() bool { _, e := os.Stat("/run/systemd/system"); return e == nil }
 func (a *app) system(w http.ResponseWriter, r *http.Request) {
 	resources := a.monitor.snapshot(time.Now())
 	var rx, tx uint64
+	var hasCounters, badCounters bool
+	netAt := time.Now()
 	for _, l := range strings.Split(file("/proc/net/dev"), "\n") {
 		parts := strings.SplitN(l, ":", 2)
 		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "lo" {
 			continue
 		}
 		f := strings.Fields(parts[1])
-		if len(f) >= 9 {
-			rx += number(f[0])
-			tx += number(f[8])
+		if len(f) < 9 {
+			badCounters = true
+			continue
 		}
+		rcv, e1 := strconv.ParseUint(f[0], 10, 64)
+		sent, e2 := strconv.ParseUint(f[8], 10, 64)
+		if e1 != nil || e2 != nil || rx+rcv < rx || tx+sent < tx {
+			badCounters = true
+			continue
+		}
+		hasCounters = true
+		rx += rcv
+		tx += sent
 	}
+	a.monitor.recordNetwork(netAt, rx, tx, hasCounters && !badCounters)
 	load := []float64{0, 0, 0}
 	f := strings.Fields(file("/proc/loadavg"))
 	for i := 0; i < 3 && i < len(f); i++ {
@@ -296,18 +312,22 @@ func (a *app) system(w http.ResponseWriter, r *http.Request) {
 			osName = strings.Trim(strings.TrimPrefix(l, "PRETTY_NAME="), "\"")
 		}
 	}
-	output(w, 200, map[string]any{"version": version, "hostname": name, "os": osName, "arch": runtime.GOARCH, "uptime_seconds": uint64(uptime()), "cpu_percent": resources.CPUPercent, "cpu_cores": runtime.NumCPU(), "load": load, "memory": resources.Memory, "swap": resources.Swap, "disk": resources.Disk, "resource_monitor": resources.Monitor, "network": map[string]uint64{"rx_bytes": rx, "tx_bytes": tx}, "timestamp": time.Now().Unix(), "capabilities": map[string]bool{"process_signal": os.Geteuid() == 0, "service_control": os.Geteuid() == 0 && systemd(), "power": a.power && os.Geteuid() == 0 && systemd(), "exec": a.jobs != nil}})
+	output(w, 200, map[string]any{"version": version, "hostname": name, "os": osName, "arch": runtime.GOARCH, "uptime_seconds": uint64(uptime()), "cpu_percent": resources.CPUPercent, "cpu_cores": runtime.NumCPU(), "load": load, "memory": resources.Memory, "swap": resources.Swap, "disk": resources.Disk, "resource_monitor": resources.Monitor, "network": map[string]uint64{"rx_bytes": rx, "tx_bytes": tx}, "timestamp": time.Now().Unix(), "capabilities": map[string]bool{"resource_history": true, "process_details": true, "process_cpu_recent": true, "process_signal": os.Geteuid() == 0, "service_control": os.Geteuid() == 0 && systemd(), "power": a.power && os.Geteuid() == 0 && systemd(), "exec": a.jobs != nil}})
 }
 
 type process struct {
-	PID    int     `json:"pid"`
-	Name   string  `json:"name"`
-	User   string  `json:"user"`
-	State  string  `json:"state"`
-	CPU    float64 `json:"cpu_percent"`
-	Memory uint64  `json:"memory_bytes"`
-	Start  string  `json:"start_time"`
-	PPID   int     `json:"-"`
+	PID        int      `json:"pid"`
+	Name       string   `json:"name"`
+	User       string   `json:"user"`
+	State      string   `json:"state"`
+	CPU        float64  `json:"cpu_percent"`
+	RecentCPU  *float64 `json:"cpu_recent_percent,omitempty"`
+	IntervalMS int64    `json:"cpu_interval_ms,omitempty"`
+	ticks      uint64
+	threads    int
+	Memory     uint64 `json:"memory_bytes"`
+	Start      string `json:"start_time"`
+	PPID       int    `json:"-"`
 }
 
 func parseStat(raw string, up float64) (process, error) {
@@ -317,7 +337,11 @@ func parseStat(raw string, up float64) (process, error) {
 	if left < 1 || right <= left {
 		return p, errors.New("Invalid process stat")
 	}
-	p.PID, _ = strconv.Atoi(strings.TrimSpace(raw[:left]))
+	pid, err := strconv.Atoi(strings.TrimSpace(raw[:left]))
+	if err != nil || pid <= 0 {
+		return p, errors.New("invalid process ID")
+	}
+	p.PID = pid
 	p.Name = raw[left+1 : right]
 	f := strings.Fields(raw[right+1:])
 	if len(f) < 22 {
@@ -325,11 +349,18 @@ func parseStat(raw string, up float64) (process, error) {
 	}
 	p.State = f[0]
 	p.PPID, _ = strconv.Atoi(f[1])
+	p.threads, _ = strconv.Atoi(f[17])
 	p.Start = f[19]
-	// Linux USER_HZ is 100 on the supported architectures, independent of kernel CONFIG_HZ.
-	elapsed := up - float64(number(p.Start))/100
+	start, startErr := strconv.ParseUint(p.Start, 10, 64)
+	user, userErr := strconv.ParseUint(f[11], 10, 64)
+	system, systemErr := strconv.ParseUint(f[12], 10, 64)
+	if startErr != nil || userErr != nil || systemErr != nil || user+system < user {
+		return p, errors.New("invalid process CPU counters")
+	}
+	p.ticks = user + system
+	elapsed := up - float64(start)/processTicksPerSecond
 	if elapsed > 0 {
-		p.CPU = 100 * (float64(number(f[11])) + float64(number(f[12]))) / 100 / elapsed
+		p.CPU = 100 * float64(p.ticks) / processTicksPerSecond / elapsed
 	}
 	rss, _ := strconv.ParseInt(f[21], 10, 64)
 	if rss > 0 {
@@ -355,29 +386,41 @@ func users() map[string]string {
 	return m
 }
 func (a *app) processes(w http.ResponseWriter, r *http.Request) {
-	entries, e := os.ReadDir("/proc")
-	if e != nil {
-		fail(w, 500, e.Error())
-		return
+	params := r.URL.Query()
+	order := params.Get("sort")
+	ctx := r.Context()
+	var baseline map[int]processCPUPoint
+	if params.Has("cpu_window") {
+		if len(params["sort"]) != 1 || order != "cpu" || len(params["cpu_window"]) != 1 || params.Get("cpu_window") != "1s" {
+			fail(w, 400, "Use cpu_window=1s with sort=cpu")
+			return
+		}
+		if !a.cpuSampleMu.TryLock() {
+			fail(w, 429, "Process CPU sampling in progress; try again shortly")
+			return
+		}
+		defer a.cpuSampleMu.Unlock()
+		var err error
+		baseline, err = processCPUBaseline(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				fail(w, 500, err.Error())
+			}
+			return
+		}
+		order = "recent"
+	} else if order != "cpu" {
+		order = "memory"
 	}
 	ps := []process{}
 	names := users()
-	up := uptime()
-	for _, en := range entries {
-		pid, e := strconv.Atoi(en.Name())
-		if e != nil {
-			continue
-		}
-		b, readErr := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-		if readErr != nil {
-			continue
-		}
-		p, e := parseStat(string(b), up)
-		if e != nil {
-			continue
+	query := strings.ToLower(strings.TrimSpace(params.Get("q")))
+	err := walkProcessStats(ctx, func(p process) {
+		if baseline != nil {
+			p.measureCPU(baseline[p.PID], time.Now())
 		}
 		p.User = "?"
-		for _, l := range strings.Split(file(fmt.Sprintf("/proc/%d/status", pid)), "\n") {
+		for _, l := range strings.Split(file(fmt.Sprintf("/proc/%d/status", p.PID)), "\n") {
 			if strings.HasPrefix(l, "Uid:") {
 				f := strings.Fields(l)
 				if len(f) > 1 {
@@ -389,20 +432,18 @@ func (a *app) processes(w http.ResponseWriter, r *http.Request) {
 				break
 			}
 		}
-		ps = append(ps, p)
-	}
-	query := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("q")))
-	if query != "" {
-		filtered := make([]process, 0, len(ps))
-		for _, p := range ps {
-			if strings.Contains(strings.ToLower(p.Name), query) || strings.Contains(strings.ToLower(p.User), query) || strconv.Itoa(p.PID) == query {
-				filtered = append(filtered, p)
-			}
+		if query == "" || strings.Contains(strings.ToLower(p.Name), query) || strings.Contains(strings.ToLower(p.User), query) || strconv.Itoa(p.PID) == query {
+			ps = append(ps, p)
 		}
-		ps = filtered
+	})
+	if err != nil {
+		if ctx.Err() == nil {
+			fail(w, 500, err.Error())
+		}
+		return
 	}
-	sortProcesses(ps, r.URL.Query().Get("sort") == "cpu")
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	sortProcesses(ps, order)
+	limit, _ := strconv.Atoi(params.Get("limit"))
 	if limit <= 0 {
 		limit = 100
 	}
@@ -412,7 +453,11 @@ func (a *app) processes(w http.ResponseWriter, r *http.Request) {
 	if len(ps) > limit {
 		ps = ps[:limit]
 	}
-	output(w, 200, map[string]any{"processes": ps, "timestamp": time.Now().Unix()})
+	response := map[string]any{"processes": ps, "timestamp": time.Now().Unix()}
+	if baseline != nil {
+		response["cpu_window"] = "1s"
+	}
+	output(w, 200, response)
 }
 func protectedProcess(p process) bool {
 	if p.PID <= 1 {

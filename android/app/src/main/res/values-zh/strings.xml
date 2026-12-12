@@ -66,6 +66,20 @@
     <string name="load_value">负载 %1$s\n1 / 5 / 15 分钟</string>
     <string name="memory">内存</string>
     <string name="disk">根分区 (/)</string>
+    <string name="inspect_cpu">按 CPU 占用查看进程</string>
+    <string name="resource_history">近一小时</string>
+    <string name="history_note">每分钟一柱，越往右越新。空白表示缺少样本。网络速率仅来自连续的概览读取。服务重启后历史清空。</string>
+    <string name="history_peak">峰值</string>
+    <string name="process_details">进程详情</string>
+    <string name="threads">线程数</string>
+    <string name="io_read">磁盘读取</string>
+    <string name="io_write">磁盘写入</string>
+    <string name="io_note">读写量为进程启动以来的累计值，— 表示不可用。</string>
+    <string name="cpu_recent">CPU 1秒</string>
+    <string name="top_cpu_recent">短时 CPU 占用前 100 项</string>
+    <string name="cpu_recent_note" formatted="false">按需采样约 1 秒，100% 代表一个核心。— 表示没有可比较的样本。</string>
+    <string name="inspect_memory">按内存占用查看进程</string>
+    <string name="inspect_disk">查看挂载点</string>
     <string name="resource_alert_title">服务端告警：资源占用过高</string>
     <string name="resource_alert_item">%1$s %2$s · 阈值 %3$s</string>
     <string name="resource_alert_note">告警与阈值由服务端监控给出，手机不自行判断占用；仅在此页面打开时更新。</string>
@@ -352,4 +366,10 @@
         <item quantity="other">%1$d 个文件</item>
     </plurals>
     <string name="unit_installed">已安装 · %1$s</string>
+    <string name="show_resource_details">资源详情</string>
+    <string name="hide_resource_details">收起资源详情</string>
+    <string name="service_controls">服务管理</string>
+    <string name="log_copy_options">复制选项</string>
+    <string name="hide_copy_options">收起复制选项</string>
+    <string name="no_log_entries">该服务暂无日志。</string>
 </resources>

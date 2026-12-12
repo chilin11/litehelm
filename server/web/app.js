@@ -151,7 +151,8 @@ function bytes(n) {
 }
 const ratio = (used, total) => (fin(used) && fin(total) && total > 0 && used >= 0 && used <= total ? (used / total) * 100 : NaN);
 const pctText = (p) => (fin(p) ? p.toFixed(1) + ' %' : DASH);
-function parseResourceMonitor(d, fresh = true) {
+const MONITOR_MAX_AGE_MS = 15000;
+function parseResourceMonitor(d, fresh = true, receivedAt = Date.now()) {
   if (!d || typeof d !== 'object') {
     return { state: 'missing', threshold: null, alerts: [], sampledAt: null };
   }
@@ -161,7 +162,7 @@ function parseResourceMonitor(d, fresh = true) {
   }
   const rawState = typeof rm.state === 'string' ? rm.state.trim().toLowerCase() : '';
   const sampledAt = fin(rm.sampled_at) && rm.sampled_at > 0 ? rm.sampled_at : null;
-  const threshold = fin(rm.threshold_percent) && rm.threshold_percent >= 0 && rm.threshold_percent <= 100
+  const threshold = fin(rm.threshold_percent) && rm.threshold_percent > 0 && rm.threshold_percent <= 100
     ? rm.threshold_percent
     : null;
 
@@ -187,7 +188,7 @@ function parseResourceMonitor(d, fresh = true) {
   if (rawState === 'expired') {
     return { state: 'expired', threshold, alerts, sampledAt };
   }
-  if (rawState !== 'ok' || !Array.isArray(rm.alerts)) {
+  if (rawState !== 'ok' || !threshold || !Array.isArray(rm.alerts) || alerts.length !== rm.alerts.length) {
     return { state: 'error', threshold, alerts: [], sampledAt };
   }
 
@@ -197,9 +198,10 @@ function parseResourceMonitor(d, fresh = true) {
   if (!sampledAt) {
     return { state: 'error', threshold, alerts: [], sampledAt: null };
   }
-  const nowSec = fin(d.timestamp) && d.timestamp > 0 ? d.timestamp : (Date.now() / 1000);
-  const age = nowSec - sampledAt;
-  if (age > 60 || age < -30) {
+  // Compare clocks independently: the server dates its sample, the browser dates receipt.
+  const reference = fin(d.timestamp) && d.timestamp > 0 ? d.timestamp : receivedAt / 1000;
+  const sinceRefresh = Date.now() - receivedAt;
+  if (Math.abs(reference - sampledAt) * 1000 >= MONITOR_MAX_AGE_MS || sinceRefresh < 0 || sinceRefresh >= MONITOR_MAX_AGE_MS) {
     return { state: 'expired', threshold, alerts, sampledAt };
   }
 
@@ -522,18 +524,67 @@ function renderLogin(message = '') {
   input.focus();
 }
 
+// Read-only diagnostics: one explicit GET per open/refresh, never a poll.
+function diagnosticDialog(title, path, render) {
+  const body = h('div', { role: 'status' });
+  const refresh = refreshBtn(load);
+  async function load() {
+    refresh.busy(true);
+    fill(body, t('reading'));
+    try {
+      const d = await api('GET', path);
+      if (body.isConnected) fill(body, render(d));
+    } catch (e) {
+      if (body.isConnected) fill(body, errorBlock(e.message, load));
+    } finally { refresh.busy(false); }
+  }
+  dialog({ title, body: () => [h('div', { class: 'kv-line' }, S.sys?.hostname, refresh), body] });
+  load();
+}
+function showHistory() {
+  diagnosticDialog(t('resource_history'), 'system/history', ({ points }) => {
+    if (!Array.isArray(points) || points.length !== 60) throw new ApiError(t('err_data_format'));
+    const series = [['cpu', 'CPU'], ['memory', t('memory')], ['disk', t('root_disk')],
+      ['rx_bps', t('receive')], ['tx_bps', t('send')]];
+    return [h('p', { class: 'note', text: t('history_note') }),
+      series.map(([key, name]) => {
+        const rate = key.endsWith('_bps');
+        const values = points.map((p) => fin(p?.[key]) && p[key] >= 0 ? p[key] : -1);
+        const peak = Math.max(...values), scale = rate ? Math.max(peak, 1) : 100;
+        const valueText = (v) => v < 0 ? DASH : rate ? bytes(v) + '/s' : pctText(v);
+        const when = (i) => clock(points[i].timestamp * 1000);
+        const summary = peak < 0 ? t('no_data') : `${t('history_peak')} ${valueText(peak)} · ${when(values.lastIndexOf(peak))}`;
+        return h('div', { class: 'trend' }, h('div', { class: 'kv-line' }, name, h('b', { text: summary })),
+          h('div', { class: 'trend-bars' + (rate ? ' rate' : ''), 'aria-hidden': 'true' },
+            values.map((v, i) => h('i', { title: `${when(i)} · ${valueText(v)}`,
+              style: { height: v < 0 ? '0' : `max(2px, ${Math.min(100, v / scale * 100)}%)` } }))));
+      })];
+  });
+}
+function showProcessDetails(p) {
+  diagnosticDialog(`${t('process_details')} · PID ${p.pid}`, `processes/${p.pid}/details?start_time=${enc(p.start_time)}`, (d) => {
+    if (d.pid !== p.pid || d.start_time !== p.start_time) throw new ApiError(t('err_data_format'));
+    const fields = [['PPID', d.ppid], [t('threads'), d.threads], [t('uptime'), duration(d.elapsed_seconds)],
+      [t('memory'), bytes(d.memory_bytes)], [t('io_read'), bytes(d.read_bytes)], [t('io_write'), bytes(d.write_bytes)]];
+    return [h('dl', { class: 'kv' }, fields.map(([k, v]) => [h('dt', { text: k }), h('dd', { text: v ?? DASH })])),
+      h('p', { class: 'note', text: t('io_note') })];
+  });
+}
+
 // ---------------------------------------------------------------- overview
 function overview(el, ctx) {
-  let data = S.sys, at = S.sysAt, err = '', loading = false, timer = 0, prev = null, rates = null;
+  let data = S.sys, at = S.sysAt, err = '', loading = false, timer = 0, expiry = 0, prev = null, rates = null;
   const rb = refreshBtn(() => load());
+  const trend = h('button', { class: 'btn small', type: 'button', text: t('resource_history'), onclick: showHistory });
   const hostEl = h('h1', { 'data-hostname': '', text: data ? data.hostname : DASH });
   const osEl = h('div', { class: 'sub' });
   const body = h('div', { 'aria-live': 'off' });
   add(el, [h('div', { class: 'head' },
     h('div', {}, h('div', { class: 'eyebrow', text: t('current_host') }), hostEl, osEl),
-    h('div', { class: 'head-actions' }, rb)), body]);
+    h('div', { class: 'head-actions' }, trend, rb)), body]);
 
   function render() {
+    trend.classList.toggle('hidden', !data?.capabilities?.resource_history);
     if (!data) {
       fill(body, err ? errorBlock(t('cannot_connect', err), load) : emptyBlock(t('loading_host')));
       return;
@@ -549,17 +600,27 @@ function overview(el, ctx) {
       const m = /^(.*?) (\S+)$/.exec(txt);
       return m ? [m[1], h('small', { text: m[2] })] : [txt];
     };
+    const diagnostics = new Map([
+      ['cpu', [d.capabilities?.process_cpu_recent ? '#/processes/recent' : '#/processes/cpu', t('inspect_cpu')]],
+      ['memory', ['#/processes/memory', t('inspect_memory')]],
+      ['disk', ['#/disks', t('inspect_disk')]],
+    ]);
+    const metric = (key, label, ...content) => {
+      const [href, title] = diagnostics.get(key);
+      return h('a', { class: 'metric', href, title, 'aria-description': title },
+        h('div', { class: 'stat-label' }, label, icon('chevron')), content);
+    };
     const resources = h('div', { class: 'panel' },
       h('div', { class: 'panel-title' }, t('resources'), h('span', { class: 'small muted', text: fin(d.cpu_cores) ? t('n_cores', d.cpu_cores) : '' })),
       h('div', { class: 'cpu' },
-        h('div', {}, h('div', { class: 'stat-label' }, 'CPU'), h('div', { class: 'big num ok' }, unit(pctText(cpu)))),
+        metric('cpu', 'CPU', h('div', { class: 'big num ok' }, unit(pctText(cpu)))),
         h('div', { class: 'small sub', style: { textAlign: 'right' } }, t('load'), h('div', { class: 'num', text: load }), h('div', { class: 'muted', text: t('load_windows') }))),
       bar(cpu, 'thick'),
       h('hr', { class: 'divider' }),
       h('div', { class: 'cols sep' },
-        h('div', {}, h('div', { class: 'stat-label' }, t('memory')), h('div', { class: 'mid num cy' }, unit(pctText(memP))),
+        metric('memory', t('memory'), h('div', { class: 'mid num cy' }, unit(pctText(memP))),
           h('div', { class: 'small sub num', text: `${bytes(mem.used)} / ${bytes(mem.total)}` }), bar(memP, 'cy')),
-        h('div', {}, h('div', { class: 'stat-label' }, t('root_disk')), h('div', { class: 'mid num ok' }, unit(pctText(diskP))),
+        metric('disk', t('root_disk'), h('div', { class: 'mid num ok' }, unit(pctText(diskP))),
           h('div', { class: 'small sub num', text: `${bytes(disk.used)} / ${bytes(disk.total)}` }), bar(diskP))),
       h('hr', { class: 'divider' }),
       h('div', { class: 'kv-line' }, h('span', { text: 'Swap' }), h('b', { class: 'num', text: swap.total === 0 ? t('swap_off') : `${bytes(swap.used)} / ${bytes(swap.total)}` })));
@@ -581,22 +642,32 @@ function overview(el, ctx) {
         ? [h('div', { class: 'fav-list' }, list.map((n) => h('a', { class: 'chip', href: '#/services/' + enc(n), title: n }, icon('star'), n))),
           h('p', { class: 'note', text: t('favorites_note') })]
         : h('p', { class: 'note', text: t('favorites_empty') }));
-    const monitor = parseResourceMonitor(d, !stale);
+    clearTimeout(expiry);
+    const monitor = parseResourceMonitor(d, !stale, at);
     const thresholdText = fin(monitor.threshold) ? `${monitor.threshold} %` : DASH;
     const alertName = (item) => {
       const res = item.resource || item.kind;
       return res === 'cpu' ? 'CPU' : res === 'memory' ? t('memory') : res === 'disk' ? t('root_disk') : res;
     };
-    const renderAlertList = (items) => h('div', { class: 'resource-alert-list' }, items.map((item) =>
-      h('div', { class: 'resource-alert-item' }, t('resource_alert_item', alertName(item), pctText(item.percent), thresholdText))));
+    const renderAlertList = (items) => h('div', { class: 'resource-alert-list' }, items.map((item) => {
+      const target = monitor.state === 'ok' && diagnostics.get(item.resource);
+      return h('div', { class: 'resource-alert-item' },
+        t('resource_alert_item', alertName(item), pctText(item.percent), thresholdText),
+        target ? h('a', { class: 'link', href: target[0] }, target[1], icon('chevron')) : null);
+    }));
 
     let alertEl = null;
     if (monitor.state === 'ok') {
+      // A stalled request can outlive the report. Expiry only redraws, never fetches.
+      if (!document.hidden) expiry = setTimeout(render, Math.max(0, at + MONITOR_MAX_AGE_MS - Date.now()));
       if (monitor.alerts.length) {
         alertEl = h('div', { class: 'resource-alert', role: 'alert', 'aria-live': 'polite' },
           h('div', { class: 'resource-alert-title' }, icon('alert'), t('resource_alert_title')),
           renderAlertList(monitor.alerts),
           h('div', { class: 'resource-alert-note' }, t('resource_alert_note')));
+      } else {
+        resources.append(h('div', { class: 'statusline' }, h('span', { class: 'dot ok' }),
+          t('monitor_ok', thresholdText, clock(monitor.sampledAt * 1000))));
       }
     } else if (monitor.state === 'warming_up') {
       alertEl = h('div', { class: 'resource-alert warming', role: 'status', 'aria-live': 'polite' },
@@ -616,6 +687,8 @@ function overview(el, ctx) {
         h('div', { class: 'resource-alert-title' }, icon('alert'), t('resource_monitor_unavailable')),
         h('div', { class: 'resource-alert-note no-list' }, t('resource_monitor_missing_note')));
     }
+    // Keep keyboard focus on the same shortcut when the polling render replaces the cards.
+    const focused = body.contains(document.activeElement) ? document.activeElement : null;
     fill(body,
       stale ? staleBanner(err) : null,
       h('div', { class: 'uptime' }, h('span', { class: 'stat-label' }, icon('clock'), t('uptime')), h('b', { class: 'num', text: duration(d.uptime_seconds) })),
@@ -625,6 +698,10 @@ function overview(el, ctx) {
       h('div', { class: 'statusline' },
         h('span', { class: 'status' }, h('span', { class: 'dot ' + (stale ? 'warn' : 'ok') }), t('refresh_note')),
         h('span', { class: stale ? 'warn' : '', text: stale ? t('stale_last_success', clock(at)) : t('updated_at', clock(at)) })));
+    if (focused?.href) {
+      const links = [...body.querySelectorAll('a')].filter((link) => link.href === focused.href);
+      (links.find((link) => link.className === focused.className) || links[0])?.focus({ preventScroll: true });
+    }
   }
   function sample(d) {
     const n = d.network || {}, ts = d.timestamp;
@@ -652,21 +729,33 @@ function overview(el, ctx) {
     if (!document.hidden) timer = setTimeout(load, 5000);
   }
   render();
-  load();
+  if (!document.hidden) load();
   return {
-    unmount() { clearTimeout(timer); },
-    visibility(hidden) { clearTimeout(timer); prev = null; rates = null; if (!hidden) load(); },
+    unmount() { clearTimeout(timer); clearTimeout(expiry); },
+    visibility(hidden) {
+      clearTimeout(timer); clearTimeout(expiry); prev = null; rates = null;
+      if (!hidden) { render(); load(); }
+    },
   };
 }
 
 // ---------------------------------------------------------------- processes
 function processes(el, ctx) {
-  let sort = 'memory', limit = 100, q = '', data = null, err = '', loading = false;
+  let sort = ['cpu', 'recent'].includes(ctx.arg) ? ctx.arg : 'memory';
+  let limit = 100, q = '', data = null, err = '', loading = false;
   const rb = refreshBtn(() => load());
   const sub = h('div', { class: 'sub' });
-  const sortSeg = segmented([['memory', t('memory')], ['cpu', t('cpu_average')]], sort, (v) => { sort = v; data = null; load(); });
-  const limitSeg = segmented([[100, t('top_n', 100)], [300, t('top_n', 300)]], limit, (v) => { limit = v; load(); });
-  let searchTimer;
+  const sortSeg = segmented([['memory', t('memory')], ['cpu', t('cpu_average')], ['recent', t('cpu_recent')]], sort, (v) => {
+    if (sort === v) return;
+    sort = v;
+    history.replaceState(history.state, '', '#/processes/' + sort);
+    data = null; err = ''; load();
+  });
+  const limitSeg = segmented([[100, t('top_n', 100)], [300, t('top_n', 300)]], limit, (v) => {
+    if (limit === v) return;
+    limit = v; data = null; err = ''; load();
+  });
+  let searchTimer = 0;
   const search = searchBox(t('search_processes'), (v) => {
     q = v;
     renderList();
@@ -674,23 +763,24 @@ function processes(el, ctx) {
     searchTimer = setTimeout(() => { if (ctx.alive()) load(); }, 300);
   });
   const listEl = h('div');
+  const note = h('p', { class: 'note', style: { margin: '0 0 12px' } });
   add(el, [head(t('nav_processes'), sub, rb),
-    h('div', { class: 'toolbar' }, sortSeg.el, limitSeg.el, search.el),
-    h('p', { class: 'note', style: { margin: '0 0 12px' }, text: t('cpu_note') }), listEl]);
+    h('div', { class: 'toolbar' }, sortSeg.el, limitSeg.el, search.el), note, listEl]);
 
   function metric(p) {
-    const cpu = fin(p.cpu_percent) ? p.cpu_percent.toFixed(1) + ' %' : DASH;
-    return sort === 'cpu' ? [cpu, bytes(p.memory_bytes)] : [bytes(p.memory_bytes), cpu];
+    const cpu = pctText(sort === 'recent' ? p.cpu_recent_percent : p.cpu_percent);
+    return sort === 'memory' ? [bytes(p.memory_bytes), cpu] : [cpu, bytes(p.memory_bytes)];
   }
   function renderList() {
-    sub.textContent = t(sort === 'cpu' ? 'top_cpu' : 'top_memory', limit);
+    sub.textContent = t(sort === 'recent' ? 'top_cpu_recent' : sort === 'cpu' ? 'top_cpu' : 'top_memory', limit);
+    note.textContent = t(sort === 'recent' ? 'cpu_recent_note' : 'cpu_note');
     if (!data) { fill(listEl, err ? errorBlock(err, load) : emptyBlock(t('loading_processes'))); return; }
     const needle = lower(q.trim());
     const rows = needle ? data.filter((p) => lower(p.name).includes(needle) || String(p.pid).includes(needle) || lower(p.user).includes(needle)) : data;
-    const sortHead = sort === 'cpu' ? [t('cpu_average'), t('memory')] : [t('memory'), t('cpu_average')];
+    const sortHead = sort === 'memory' ? [t('memory'), t('cpu_average')] : [t(sort === 'recent' ? 'cpu_recent' : 'cpu_average'), t('memory')];
     fill(listEl,
       err ? staleBanner(err) : null,
-      !data.length ? emptyBlock(t('no_processes'))
+      !data.length && !needle ? emptyBlock(t('no_processes'))
         : !rows.length ? emptyBlock(t('no_matching_processes'), h('button', { class: 'btn', type: 'button', text: t('clear_search'), onclick: () => { search.input.value = ''; search.input.dispatchEvent(new Event('input')); } }))
           : h('div', { class: 'list' },
             h('div', { class: 'row th proc' }, h('div', { text: t('process') }), h('div', { text: 'PID' }), h('div', { text: t('user') }), h('div', { text: t('state') }),
@@ -707,20 +797,32 @@ function processes(el, ctx) {
                 h('div', { class: 'cell r num only-m' }, m1, h('span', { class: 'l2', text: m2 })));
             })));
   }
+  function requestPath() {
+    const query = q.trim() ? `&q=${enc(q.trim())}` : '';
+    const order = sort === 'memory' ? '' : sort === 'recent' ? '&sort=cpu&cpu_window=1s' : '&sort=cpu';
+    return `processes?limit=${limit}${order}${query}`;
+  }
   async function load() {
+    clearTimeout(searchTimer); searchTimer = 0;
+    renderList();
     if (loading) return;
-    loading = true; rb.busy(true); renderList();
+    const path = requestPath();
+    loading = true; rb.busy(true);
     try {
-      const qParam = q.trim() ? `&q=${enc(q.trim())}` : '';
-      const d = await api('GET', `processes?limit=${limit}${sort === 'cpu' ? '&sort=cpu' : ''}${qParam}`);
-      if (!ctx.alive()) return;
-      if (!Array.isArray(d.processes)) throw new ApiError(t('err_data_format'));
-      data = d.processes; err = '';
-    } catch (e) { if (!ctx.alive()) return; err = e.message; }
-    loading = false; rb.busy(false); renderList();
+      const d = await api('GET', path);
+      if (!Array.isArray(d.processes) || (sort === 'recent' && d.cpu_window !== '1s')) throw new ApiError(t('err_data_format'));
+      if (ctx.alive() && path === requestPath()) { data = d.processes; err = ''; }
+    } catch (e) {
+      if (ctx.alive() && path === requestPath()) err = e.message;
+    }
+    if (!ctx.alive()) return;
+    loading = false; rb.busy(false);
+    // Coalesce changes during a slow read. A pending debounce already owns the next read.
+    if (path !== requestPath() && !searchTimer) load();
+    else renderList();
   }
   load();
-  return {};
+  return { unmount() { clearTimeout(searchTimer); } };
 }
 function signalDialog(p, after) {
   let sig = 'TERM', btn;
@@ -742,6 +844,7 @@ function signalDialog(p, after) {
       h('dl', { class: 'kv' }, h('dt', { text: 'PID' }), h('dd', { class: 'mono', text: p.pid }), h('dt', { text: t('user') }), h('dd', { text: p.user }),
         h('dt', { text: t('state') }), h('dd', { class: 'mono', text: p.state }), h('dt', { text: t('start_id') }), h('dd', { class: 'mono', text: p.start_time || DASH }),
         h('dt', { text: t('host') }), h('dd', { text: S.sys ? S.sys.hostname : DASH })),
+      caps().process_details && p.start_time ? h('button', { class: 'btn block', type: 'button', text: t('process_details'), onclick: () => showProcessDetails(p) }) : null,
       cTerm, cKill,
       reason ? h('div', { class: 'banner warn' }, icon('lock'), reason) : null],
     foot: (c) => [cancelBtn(c), btn = h('button', { type: 'button', disabled: !!reason, onclick: async () => {

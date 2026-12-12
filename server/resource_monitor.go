@@ -66,10 +66,11 @@ type resourceSnapshot struct {
 }
 
 type resourceMonitor struct {
-	mu     sync.RWMutex
-	latest resourceSnapshot
-	read   func() (resourceReading, error)
-	done   chan struct{}
+	mu      sync.RWMutex
+	latest  resourceSnapshot
+	history resourceHistory
+	read    func() (resourceReading, error)
+	done    chan struct{}
 	// Only the single sampling goroutine accesses the CPU baseline.
 	previous   *resourceReading
 	previousAt time.Time
@@ -161,6 +162,7 @@ func (m *resourceMonitor) sample(now time.Time) {
 	}
 	m.mu.Lock()
 	m.latest = s
+	m.history.record(s)
 	m.mu.Unlock()
 }
 

@@ -48,7 +48,9 @@ public final class MainActivity extends Activity {
     private long lastSystemSuccess, rxBase=-1, txBase=-1, timeBase=-1;
     private volatile boolean foreground, destroyed;
     private boolean busy, loadPending, connected, systemFresh, processesFresh, servicesFresh;
-    private boolean processCpu, validating, dirty, networkSample;
+    private enum ProcessSort { MEMORY, CPU, RECENT }
+    private ProcessSort processSort;
+    private boolean validating, dirty, networkSample;
     private int page=3, serviceFilter;
     private volatile int generation;
     private final int[] scrollY=new int[5];
@@ -79,7 +81,8 @@ public final class MainActivity extends Activity {
 
     private static final class State {
         String address="", token="", name="", editingId="", processQuery="", serviceQuery="", notice="";
-        boolean draft, cpu, dirty; int page=3, filter;
+        ProcessSort processSort=ProcessSort.MEMORY;
+        boolean draft, dirty; int page=3, filter;
         String jobName="", jobScript="", jobView=""; int jobTimeout=1800;
         volatile ApiClient.Config config;
         ProfileBook book;
@@ -108,13 +111,13 @@ public final class MainActivity extends Activity {
         config=book.active()==null?null:book.active().config;
         editingId=state.draft?state.editingId:book.activeId;
         page=config==null?3:(state.draft?state.page:0);
-        processCpu=state.cpu; serviceFilter=state.filter;
+        processSort=state.processSort; serviceFilter=state.filter;
         processQuery=state.processQuery; serviceQuery=state.serviceQuery; jobView=state.jobView; dirty=state.dirty;
         buildShell();
         switchPage(page,false);
     }
     @Override public Object onRetainNonConfigurationInstance() {
-        captureDraft(); state.config=config; state.book=book; state.page=page; state.cpu=processCpu; state.filter=serviceFilter;
+        captureDraft(); state.config=config; state.book=book; state.page=page; state.processSort=processSort; state.filter=serviceFilter;
         state.processQuery=processQuery; state.serviceQuery=serviceQuery; state.jobView=jobView; state.dirty=dirty; state.owner=null;
         return state;
     }
@@ -250,6 +253,8 @@ public final class MainActivity extends Activity {
     }
     private void stopPolls() {handler.removeCallbacks(poll);handler.removeCallbacks(jobTick);handler.removeCallbacks(processSearchReload);}
     private void schedulePoll() {
+        // Completing a list read must not cancel a newer search still waiting for its debounce.
+        if(page==1)return;
         stopPolls();boolean mutating=ApiClient.MUTATING.get(),open=sheet!=null;
         if(RequestPolicy.poll(foreground,page,config!=null,busy,mutating,open))handler.postDelayed(poll,OVERVIEW_POLL_MS);
         else if(RequestPolicy.jobPoll(foreground,page,config!=null,busy,mutating,open,jobFollow))handler.postDelayed(jobTick,jobDelay);
@@ -267,30 +272,90 @@ public final class MainActivity extends Activity {
     private boolean capability(String name) {JSONObject caps=system==null?null:system.optJSONObject("capabilities");return caps!=null && caps.optBoolean(name,false) && systemFresh && connected;}
     private void resetRates(){rxBase=txBase=timeBase=-1;networkSample=false;if(rx!=null) {rx.setText("—");tx.setText("—");}}
 
+    // An inline disclosure only changes visibility; it never fetches data or rebuilds its children.
+    private Button disclosure(LinearLayout body,int openLabel,int closeLabel) {
+        body.setVisibility(View.GONE);
+        Button toggle=button(t(openLabel),false,false,()->{});
+        toggle.setOnClickListener(v->{boolean open=body.getVisibility()!=View.VISIBLE;body.setVisibility(open?View.VISIBLE:View.GONE);toggle.setText(t(open?closeLabel:openLabel));});
+        return toggle;
+    }
+    // Both the summary and current alerts link to read-only views, never to an action or scan.
+    private void diagnosticRow(LinearLayout target,String key,String title,TextView value,Meter meter) {
+        boolean cpuSort="cpu".equals(key), storage="disk".equals(key);
+        if(!cpuSort && !storage && !"memory".equals(key)){addText(target,title,14,TEXT);return;}
+        String hint=t(storage?R.string.inspect_disk:cpuSort?R.string.inspect_cpu:R.string.inspect_memory);
+        LinearLayout link=column(), line=row();
+        link.setMinimumHeight(dp(48));link.setGravity(Gravity.CENTER_VERTICAL);link.setBackground(ripple(SURFACE,8));
+        link.setFocusable(true);link.setTooltipText(hint);
+        link.setOnClickListener(v->{if(storage)openTool("disks");else openTopProcesses(cpuSort);});
+        if(value!=null&&largeType()){
+            LinearLayout stacked=column();addText(stacked,title,14,SECONDARY);stacked.addView(value);weight(line,stacked);
+        }else{
+            weight(line,text(title,14,value==null?TEXT:SECONDARY));
+            if(value!=null)line.addView(value);
+        }
+        TextView arrow=text("›",20,MINT);arrow.setPadding(dp(8),0,0,0);arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        line.addView(arrow);link.addView(line);
+        if(meter!=null){
+            meter.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            gap(link,4);link.addView(meter,new LinearLayout.LayoutParams(-1,dp(3)));
+            watch(value,()->link.setContentDescription(title+" "+value.getText()+" · "+hint));
+        }else link.setContentDescription(title+" · "+hint);
+        target.addView(link,new LinearLayout.LayoutParams(-1,-2));
+    }
+    private void openTopProcesses(boolean cpuSort){
+        // Clear any previous filter while still on overview, so switching pages requests the full ranking once.
+        processSearch.setText("");processLoadedQuery="";
+        processSort=cpuSort?(supportsRecentCPU()?ProcessSort.RECENT:ProcessSort.CPU):ProcessSort.MEMORY;
+        processesFresh=false;processes.clear();filterProcesses();paintSort();processList.setSelection(0);
+        showMessage(processMessage,t(R.string.loading_processes),false);
+        switchPage(1,true);
+    }
+    private void detailRow(LinearLayout target,String title,TextView value) {
+        LinearLayout r=largeType()?column():row();TextView key=label(title);
+        if(largeType())r.addView(key);else weight(r,key);
+        r.addView(value);target.addView(r);gap(target,8);
+    }
     private void buildDashboard() {
         dashboard=pageColumn();dashRefresh=compact(t(R.string.refresh),()->loadCurrent());
-        LinearLayout top=largeType()?column():row();LinearLayout names=column();names.addView(label(t(R.string.current_host)));gap(names,6);hostname=text(t(R.string.waiting_connection),24,TEXT);names.addView(hostname);gap(names,6);os=text(t(R.string.tagline),12,SECONDARY);names.addView(os);if(largeType())top.addView(names,new LinearLayout.LayoutParams(-1,-2));else weight(top,names);LinearLayout.LayoutParams rp=new LinearLayout.LayoutParams(-2,-2);if(largeType())rp.topMargin=dp(12);top.addView(dashRefresh,rp);dashboard.addView(top);
+        LinearLayout top=largeType()?column():row(), names=column();
+        hostname=text(t(R.string.waiting_connection),22,TEXT);names.addView(hostname);gap(names,4);os=label("");names.addView(os);
+        if(largeType())top.addView(names);else weight(top,names);top.addView(dashRefresh);dashboard.addView(top);
         dashMessage=message(dashboard);
-        gap(dashboard,16);dashboard.addView(compact(t(R.string.host_tools),()->toolMenu()),new LinearLayout.LayoutParams(-1,-2));
-        favoritesArea=column();dashboard.addView(favoritesArea);renderFavorites();
-        LinearLayout help=row();help.addView(compact(t(R.string.retry),()->loadCurrent()),new LinearLayout.LayoutParams(0,-2,1));Button check=compact(t(R.string.check_connection),()->switchPage(3,true));LinearLayout.LayoutParams hp=new LinearLayout.LayoutParams(0,-2,1);hp.leftMargin=dp(8);help.addView(check,hp);help.setTag("errorHelp");dashboard.addView(help);help.setVisibility(View.GONE);
-        dashboardData=column();gap(dashboardData,24);LinearLayout up=row();weight(up,label(t(R.string.uptime)));uptime=text("—",14,TEXT);up.addView(uptime);dashboardData.addView(up);gap(dashboardData,24);
-        resourceAlert=column();resourceAlert.setPadding(dp(16),dp(14),dp(16),dp(14));GradientDrawable alertBg=shape(SURFACE,16,false);alertBg.setStroke(dp(1),WARN);resourceAlert.setBackground(alertBg);resourceAlert.setVisibility(View.GONE);
-        LinearLayout.LayoutParams ap=new LinearLayout.LayoutParams(-1,-2);ap.bottomMargin=dp(16);dashboardData.addView(resourceAlert,ap);
-        LinearLayout resource=panel();TextView resourceTitle=label(t(R.string.resources));resourceTitle.setTag("cores");resource.addView(resourceTitle);gap(resource,14);
-        LinearLayout cpuRow=column();LinearLayout cpuCol=column();addText(cpuCol,"CPU",12,SECONDARY);gap(cpuCol,4);cpu=text("—",48,MINT);cpuCol.addView(cpu);cpuRow.addView(cpuCol);
-        load=text(t(R.string.load_value,"—"),12,SECONDARY);gap(cpuRow,10);cpuRow.addView(load);resource.addView(cpuRow);gap(resource,12);cpuMeter=new Meter(MINT,"CPU");resource.addView(cpuMeter,new LinearLayout.LayoutParams(-1,dp(3)));divider(resource);
-        LinearLayout pair=largeType()?column():row();LinearLayout mem=column();mem.addView(label(t(R.string.memory)));gap(mem,8);memory=text("—",28,CYAN);mem.addView(memory);gap(mem,8);memoryBytes=text(t(R.string.unavailable_now),12,SECONDARY);mem.addView(memoryBytes);gap(mem,12);memMeter=new Meter(CYAN,t(R.string.memory));mem.addView(memMeter,new LinearLayout.LayoutParams(-1,dp(3)));
-        LinearLayout disc=column();disc.addView(label(t(R.string.disk)));gap(disc,8);disk=text("—",28,MINT);disc.addView(disk);gap(disc,8);diskBytes=text(t(R.string.unavailable_now),12,SECONDARY);disc.addView(diskBytes);gap(disc,12);diskMeter=new Meter(MINT,t(R.string.disk));disc.addView(diskMeter,new LinearLayout.LayoutParams(-1,dp(3)));
-        if(largeType()){pair.addView(mem);gap(pair,24);pair.addView(disc);}else {weight(pair,mem);View spacer=new View(this);pair.addView(spacer,new LinearLayout.LayoutParams(dp(20),1));weight(pair,disc);}resource.addView(pair);divider(resource);swap=text("Swap   —",12,SECONDARY);resource.addView(swap);dashboardData.addView(resource);gap(dashboardData,28);
-        LinearLayout networkHeading=row();weight(networkHeading,text(t(R.string.network_rate),15,TEXT));networkHeading.addView(text(t(R.string.current_sample),11,MUTED));dashboardData.addView(networkHeading);gap(dashboardData,20);
-        LinearLayout network=largeType()?column():row();LinearLayout receive=column();addText(receive,t(R.string.receive),12,SECONDARY);gap(receive,8);rx=text("—",28,CYAN);receive.addView(rx);LinearLayout send=column();addText(send,t(R.string.send),12,SECONDARY);gap(send,8);tx=text("—",28,TEXT);send.addView(tx);
-        if(largeType()){network.addView(receive);gap(network,20);network.addView(send);}else{weight(network,receive);View line=new View(this);line.setBackgroundColor(LINE);LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(dp(1),dp(60));lp.leftMargin=dp(16);lp.rightMargin=dp(20);network.addView(line,lp);weight(network,send);}dashboardData.addView(network);gap(dashboardData,14);counters=text(t(R.string.waiting_sample),11,MUTED);dashboardData.addView(counters);gap(dashboardData,28);addText(dashboardData,t(R.string.refresh_note),12,SECONDARY);gap(dashboardData,8);dashStamp=text(t(R.string.not_updated),11,MUTED);dashboardData.addView(dashStamp);dashboard.addView(dashboardData);attachPage(0,scroll(dashboard));updateDashboard();
+        LinearLayout help=column();pair(help,compact(t(R.string.retry),()->loadCurrent()),compact(t(R.string.check_connection),()->switchPage(3,true)));
+        help.setTag("errorHelp");dashboard.addView(help);help.setVisibility(View.GONE);
+
+        dashboardData=column();dashboard.addView(dashboardData);gap(dashboardData,12);
+        resourceAlert=column();resourceAlert.setPadding(dp(14),dp(10),dp(14),dp(10));dashboardData.addView(resourceAlert);gap(dashboardData,10);
+        LinearLayout resource=panel();resource.setPadding(dp(16),dp(12),dp(16),dp(12));dashboardData.addView(resource);
+        TextView title=label(t(R.string.resources));title.setTag("cores");resource.addView(title);gap(resource,8);
+        cpu=text("—",19,TEXT);memory=text("—",19,TEXT);disk=text("—",19,TEXT);
+        cpuMeter=new Meter(MINT,"CPU");memMeter=new Meter(CYAN,t(R.string.memory));diskMeter=new Meter(MINT,t(R.string.disk));
+        diagnosticRow(resource,"cpu","CPU",cpu,cpuMeter);
+        diagnosticRow(resource,"memory",t(R.string.memory),memory,memMeter);
+        diagnosticRow(resource,"disk",t(R.string.disk),disk,diskMeter);
+        dashStamp=label(t(R.string.not_updated));resource.addView(dashStamp);gap(resource,8);
+        LinearLayout details=column();
+        Button trends=compact(t(R.string.resource_history),this::showHistory);trends.setTag("history");
+        pair(resource,disclosure(details,R.string.show_resource_details,R.string.hide_resource_details),trends);
+        resource.addView(details);gap(details,12);
+        uptime=text("—",14,TEXT);detailRow(details,t(R.string.uptime),uptime);
+        memoryBytes=text("—",14,TEXT);detailRow(details,t(R.string.memory),memoryBytes);
+        diskBytes=text("—",14,TEXT);detailRow(details,t(R.string.disk),diskBytes);
+        load=label("");details.addView(load);gap(details,8);swap=label("");details.addView(swap);divider(details);
+        addText(details,t(R.string.network_rate),15,TEXT);gap(details,8);
+        rx=text("—",14,CYAN);tx=text("—",14,TEXT);detailRow(details,t(R.string.receive),rx);detailRow(details,t(R.string.send),tx);
+        counters=label(t(R.string.waiting_sample));details.addView(counters);gap(details,12);details.addView(label(t(R.string.refresh_note)));
+
+        favoritesArea=column();dashboard.addView(favoritesArea);renderFavorites();gap(dashboard,12);
+        dashboard.addView(compact(t(R.string.host_tools),()->toolMenu()),new LinearLayout.LayoutParams(-1,-2));
+        attachPage(0,scroll(dashboard));updateDashboard();
     }
     private void updateDashboard() {
         if(hostname==null)return;dashboardData.setVisibility(system==null?View.GONE:View.VISIBLE);
+        dashboardData.findViewWithTag("history").setVisibility(supports("resource_history")?View.VISIBLE:View.GONE);
         View help=dashboard.findViewWithTag("errorHelp");help.setVisibility(systemError.isEmpty()?View.GONE:View.VISIBLE);
-        if(system==null){hostname.setText(config==null?t(R.string.connect_server):t(R.string.waiting_host));showMessage(dashMessage,systemError.isEmpty()?t(R.string.loading_host):t(R.string.cannot_connect,systemError),true);return;}
+        if(system==null){hostname.setText(config==null?t(R.string.connect_server):t(R.string.waiting_host));os.setText("");showMessage(dashMessage,systemError.isEmpty()?t(R.string.loading_host):t(R.string.cannot_connect,systemError),!systemError.isEmpty());return;}
         showMessage(dashMessage,systemError.isEmpty()?"":t(R.string.stale_last_attempt,systemError,clock(System.currentTimeMillis())),true);
         String ver=system.optString("version","");
         hostname.setText(system.optString("hostname","—"));os.setText(system.optString("os","—")+" · "+system.optString("arch","—")+(ver.isEmpty()?"":" · "+ver));uptime.setText(duration(number(system,"uptime_seconds")));
@@ -320,11 +385,15 @@ public final class MainActivity extends Activity {
         TextView title=text(t(alert?R.string.resource_alert_title:ok?R.string.monitor_ok_title:R.string.monitor_unavailable_title),15,ok?MINT:WARN);
         title.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);resourceAlert.addView(title);
         String threshold=Double.isFinite(r.threshold)?(r.threshold==Math.rint(r.threshold)?String.format(Locale.ROOT,"%.0f\u00a0%%",r.threshold):percent(r.threshold)):"—";
-        for(ResourceAlert.Item item:r.items){String name="cpu".equals(item.resource)?"CPU":"memory".equals(item.resource)?t(R.string.memory):"disk".equals(item.resource)?t(R.string.disk):item.resource;gap(resourceAlert,8);addText(resourceAlert,t(R.string.resource_alert_item,name,percent(item.percent),threshold),14,TEXT);}
+        for(ResourceAlert.Item item:r.items){
+            String name="cpu".equals(item.resource)?"CPU":"memory".equals(item.resource)?t(R.string.memory):"disk".equals(item.resource)?t(R.string.disk):item.resource;
+            diagnosticRow(resourceAlert,item.resource,t(R.string.resource_alert_item,name,percent(item.percent),threshold),null,null);
+        }
         int reason=r.status==ResourceAlert.OFFLINE?R.string.monitor_offline:r.status==ResourceAlert.MISSING?R.string.monitor_missing:r.status==ResourceAlert.WARMING?R.string.monitor_warming:r.status==ResourceAlert.ERROR?R.string.monitor_error:r.status==ResourceAlert.EXPIRED?R.string.monitor_expired:r.status==ResourceAlert.INVALID?R.string.monitor_invalid:0;
         if(reason!=0){gap(resourceAlert,8);addText(resourceAlert,t(reason),14,TEXT);}
         if(Double.isFinite(r.threshold)){gap(resourceAlert,8);addText(resourceAlert,t(R.string.monitor_meta,threshold,clock(r.sampledAt*1000)),12,SECONDARY);}
-        gap(resourceAlert,8);addText(resourceAlert,t(r.current()?R.string.resource_alert_note:R.string.monitor_not_healthy_note),12,SECONDARY);resourceAlert.setVisibility(View.VISIBLE);
+        if(!ok){gap(resourceAlert,8);addText(resourceAlert,t(r.current()?R.string.resource_alert_note:R.string.monitor_not_healthy_note),12,SECONDARY);}
+        resourceAlert.setVisibility(View.VISIBLE);
         if(r.current()&&foreground&&!destroyed)handler.postDelayed(monitorExpiry,Math.max(0L,(long)(ResourceAlert.MAX_AGE_SECONDS*1000)-(now-lastSystemSuccess)));
     }
     private void resource(JSONObject source,TextView value,TextView detail,Meter meter){double total=number(source,"total"),used=number(source,"used");double ratio=total>0&&used>=0?100*used/total:Double.NaN;value.setText(percent(ratio));detail.setText(Double.isFinite(ratio)?bytes(used)+" / "+bytes(total):t(R.string.unavailable_now));meter.set(ratio);}
@@ -337,22 +406,141 @@ public final class MainActivity extends Activity {
 
     private void buildProcesses() {
         LinearLayout outer=column(), header=pageColumn();processHeader=header;header.setPadding(0,dp(20),0,dp(8));processRefresh=compact(t(R.string.refresh),()->{processList.setSelection(0);loadCurrent();});heading(header,t(R.string.nav_processes),t(R.string.top_memory),processRefresh);((LinearLayout)((LinearLayout)header.getChildAt(0)).getChildAt(0)).getChildAt(2).setTag("processSubtitle");
-        LinearLayout sort=row();Button mem=compact(t(R.string.memory),()->setSort(false)), cp=compact(t(R.string.cpu_average),()->setSort(true));sort.addView(mem,new LinearLayout.LayoutParams(0,-2,1));LinearLayout.LayoutParams sp=new LinearLayout.LayoutParams(0,-2,1);sp.leftMargin=dp(8);sort.addView(cp,sp);mem.setTag("sortMem");cp.setTag("sortCpu");header.addView(sort);gap(header,12);
-        processSearch=search(t(R.string.search_processes),processQuery,q->{processQuery=q;filterProcesses();handler.removeCallbacks(processSearchReload);if(page==1&&!q.trim().equals(processLoadedQuery))handler.postDelayed(processSearchReload,600);});header.addView(searchRow(processSearch));gap(header,12);addText(header,t(R.string.cpu_note),12,MUTED);processMessage=message(header);
+        LinearLayout sort=largeType()?column():row();
+        for(ProcessSort order:ProcessSort.values()){
+            int label=order==ProcessSort.MEMORY?R.string.memory:order==ProcessSort.CPU?R.string.cpu_average:R.string.cpu_recent;
+            Button b=compact(t(label),()->setSort(order));b.setTag(order);b.setPadding(dp(4),dp(8),dp(4),dp(8));
+            LinearLayout.LayoutParams lp=largeType()?new LinearLayout.LayoutParams(-1,-2):new LinearLayout.LayoutParams(0,-2,1);
+            if(order!=ProcessSort.MEMORY){if(largeType())lp.topMargin=dp(4);else lp.leftMargin=dp(4);}
+            sort.addView(b,lp);
+        }
+        header.addView(sort);gap(header,12);
+        processSearch=search(t(R.string.search_processes),processQuery,q->{
+            processQuery=q;filterProcesses();handler.removeCallbacks(processSearchReload);
+            if(page==1&&(busy||!processesFresh||!q.trim().equals(processLoadedQuery)))handler.postDelayed(processSearchReload,600);
+        });
+        header.addView(searchRow(processSearch));gap(header,12);
+        TextView note=text(t(R.string.cpu_note),12,MUTED);note.setTag("cpuNote");header.addView(note);processMessage=message(header);
         processList=new ListView(this);processList.setDivider(new android.graphics.drawable.ColorDrawable(LINE));processList.setDividerHeight(dp(1));processList.setCacheColorHint(BG);processList.setClipToPadding(false);processList.setPadding(dp(24),0,dp(24),dp(20));processList.addHeaderView(header,null,false);processAdapter=new DataAdapter(false);processList.setAdapter(processAdapter);processList.setOnItemClickListener((p,v,pos,id)->{int index=pos-processList.getHeaderViewsCount();if(index>=0&&index<processAdapter.items.size())processSheet(processAdapter.items.get(index));});outer.addView(processList,new LinearLayout.LayoutParams(-1,0,1));attachPage(1,outer);paintSort();
     }
     private EditText search(String hint,String value,java.util.function.Consumer<String> change){EditText input=input(hint,false);input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);input.setText(value);watch(input,()->change.accept(input.getText().toString()));return input;}
     private View searchRow(EditText input){LinearLayout r=row();weight(r,input);Button clear=compact(t(R.string.clear),()->input.setText(""));clear.setContentDescription(t(R.string.clear_search));LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.leftMargin=dp(8);r.addView(clear,p);return r;}
     // A sort change replaces any in-flight list read instead of being silently ignored while busy.
-    private void setSort(boolean cpu){if(cpu==processCpu)return;processCpu=cpu;processesFresh=false;processes.clear();filterProcesses();paintSort();showMessage(processMessage,t(R.string.loading_processes),false);if(foreground&&page==1&&config!=null)restartRead();}
-    private void paintSort(){View h=processHeader;if(h==null)return;Button a=h.findViewWithTag("sortMem"),b=h.findViewWithTag("sortCpu");a.setTextColor(processCpu?SECONDARY:MINT);b.setTextColor(processCpu?MINT:SECONDARY);TextView subtitle=h.findViewWithTag("processSubtitle");if(subtitle!=null)subtitle.setText(processCpu?t(R.string.top_cpu):t(R.string.top_memory));}
+    private void setSort(ProcessSort order){
+        if(order==processSort)return;
+        processSort=order;processesFresh=false;processes.clear();filterProcesses();paintSort();
+        showMessage(processMessage,t(R.string.loading_processes),false);
+        if(foreground&&page==1&&config!=null)restartRead();
+    }
+    private boolean supportsRecentCPU(){return supports("process_cpu_recent");}
+    private boolean supports(String key){
+        JSONObject caps=system==null?null:system.optJSONObject("capabilities");
+        return caps!=null&&caps.optBoolean(key,false);
+    }
+    private void paintSort(){
+        for(ProcessSort order:ProcessSort.values()){
+            Button b=processHeader.findViewWithTag(order);
+            b.setVisibility(order==ProcessSort.RECENT&&!supportsRecentCPU()?View.GONE:View.VISIBLE);
+            b.setSelected(order==processSort);b.setTextColor(b.isSelected()?MINT:SECONDARY);
+        }
+        boolean recent=processSort==ProcessSort.RECENT;
+        TextView subtitle=processHeader.findViewWithTag("processSubtitle"),note=processHeader.findViewWithTag("cpuNote");
+        subtitle.setText(t(recent?R.string.top_cpu_recent:processSort==ProcessSort.CPU?R.string.top_cpu:R.string.top_memory));
+        note.setText(t(recent?R.string.cpu_recent_note:R.string.cpu_note));
+    }
     private String serviceDesc(JSONObject s){String d=s.optString("description","");if(!d.isEmpty())return d;String st=s.optString("unit_file_state","");return st.isEmpty()?"—":t(R.string.unit_installed,st);}
-    private void loadProcesses(){showMessage(processMessage,t(R.string.loading_processes),false);final String query=processQuery.trim();String qParam=query.isEmpty()?"":"&q="+encodeSegment(query);read(config,"/api/v1/processes?limit=100"+(processCpu?"&sort=cpu":"")+qParam,false,j->{processLoadedQuery=query;processes.clear();JSONArray list=j.getJSONArray("processes");for(int i=0;i<Math.min(100,list.length());i++)processes.add(list.getJSONObject(i));processesFresh=true;filterProcesses();},e->{processesFresh=false;showMessage(processMessage,(processes.isEmpty()?e:t(R.string.error_stale,e)),true);});}
+    private void loadProcesses(){
+        showMessage(processMessage,t(R.string.loading_processes),false);
+        final String query=processQuery.trim();String qParam=query.isEmpty()?"":"&q="+encodeSegment(query);
+        if(processSort==ProcessSort.RECENT&&!supportsRecentCPU())processSort=ProcessSort.CPU;
+        paintSort();
+        final boolean recent=processSort==ProcessSort.RECENT;
+        String sort=processSort==ProcessSort.MEMORY?"":recent?"&sort=cpu&cpu_window=1s":"&sort=cpu";
+        read(config,"/api/v1/processes?limit=100"+sort+qParam,false,j->{
+            if(!query.equals(processQuery.trim()))return;
+            if(recent&&!"1s".equals(j.optString("cpu_window")))throw new Exception(t(R.string.err_data_format));
+            handler.removeCallbacks(processSearchReload);
+            processLoadedQuery=query;processes.clear();JSONArray list=j.getJSONArray("processes");
+            for(int i=0;i<Math.min(100,list.length());i++)processes.add(list.getJSONObject(i));
+            processesFresh=true;filterProcesses();
+        },e->{
+            processesFresh=false;
+            if(!query.equals(processQuery.trim()))return;
+            handler.removeCallbacks(processSearchReload);
+            showMessage(processMessage,(processes.isEmpty()?e:t(R.string.error_stale,e)),true);
+        });
+    }
     private void filterProcesses(){if(processAdapter==null)return;ArrayList<JSONObject> result=new ArrayList<>();String query=processQuery.toLowerCase(Locale.ROOT).trim();for(JSONObject p:processes)if((p.optString("name")+" "+p.optString("pid")+" "+p.optString("user")).toLowerCase(Locale.ROOT).contains(query))result.add(p);processAdapter.set(result);if(processesFresh)showMessage(processMessage,result.isEmpty()?(query.isEmpty()?t(R.string.no_processes):t(R.string.no_matching_processes)):"",false);}
     private String processBlock(JSONObject p){if(!processesFresh||!systemFresh||!connected)return t(R.string.stale_list);if(!capability("process_signal"))return t(R.string.no_process_control);if(p.optInt("pid",0)<=1)return t(R.string.process_protected);if(p.isNull("start_time")||p.optString("start_time").isEmpty())return t(R.string.missing_start);return "";}
+    private interface DiagnosticRenderer { void render(LinearLayout rows,JSONObject data) throws Exception; }
+    private void diagnosticSheet(String title,String path,DiagnosticRenderer renderer){
+        LinearLayout box=sheetBox(title),rows=column();
+        addText(box,hostLabel(),14,MINT);gap(box,8);
+        TextView info=message(box);
+        Button refresh=compact(t(R.string.refresh),()->{});
+        refresh.setOnClickListener(v->{
+            if(ApiClient.MUTATING.get()){toast(t(R.string.busy));return;}
+            enabled(refresh,false);rows.removeAllViews();showMessage(info,t(R.string.reading),false);
+            whenIdle(()->read(config,path,false,j->{
+                renderer.render(rows,j);showMessage(info,"",false);enabled(refresh,true);
+            },e->{rows.removeAllViews();showMessage(info,e,true);enabled(refresh,true);}));
+        });
+        box.addView(refresh,new LinearLayout.LayoutParams(-1,-2));gap(box,12);box.addView(rows);
+        showSheet(box);expandSheet();refresh.performClick();
+    }
+    private void showHistory(){
+        diagnosticSheet(t(R.string.resource_history),"/api/v1/system/history",(rows,j)->{
+            JSONArray points=j.getJSONArray("points");
+            if(points.length()!=60)throw new JSONException("points");
+            addText(rows,t(R.string.history_note),12,SECONDARY);
+            String[] keys={"cpu","memory","disk","rx_bps","tx_bps"};
+            String[] labels={"CPU",t(R.string.memory),t(R.string.disk),t(R.string.receive),t(R.string.send)};
+            for(int i=0;i<keys.length;i++){
+                boolean rate=i>=3;float[] values=new float[points.length()];float peak=-1;long at=0;
+                for(int k=0;k<values.length;k++){
+                    JSONObject point=points.getJSONObject(k);
+                    float value=(float)number(point,keys[i]);
+                    values[k]=Float.isFinite(value)&&value>=0?value:-1;
+                    if(values[k]>=0&&values[k]>=peak){peak=values[k];at=point.getLong("timestamp");}
+                }
+                String summary=peak<0?t(R.string.no_data):t(R.string.history_peak)+" "+(rate?bytes(peak)+"/s":percent(peak))+" · "+clock(at*1000);
+                gap(rows,14);addText(rows,labels[i]+" · "+summary,13,TEXT);gap(rows,6);
+                rows.addView(new TrendBars(values,rate?Math.max(1,peak):100,rate?CYAN:MINT),new LinearLayout.LayoutParams(-1,dp(44)));
+            }
+        });
+    }
+    private final class TrendBars extends View {
+        private final float[] values;private final float scale;private final Paint paint=new Paint();
+        TrendBars(float[] values,float scale,int color){
+            super(MainActivity.this);this.values=values;this.scale=scale;paint.setColor(color);setBackgroundColor(BG);
+            setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+        }
+        @Override protected void onDraw(Canvas canvas){
+            float step=getWidth()/(float)values.length;
+            for(int i=0;i<values.length;i++)if(values[i]>=0){
+                float height=Math.max(dp(2),getHeight()*Math.min(1,values[i]/scale));
+                canvas.drawRect(i*step,getHeight()-height,(i+1)*step-Math.min(dp(1),step/3),getHeight(),paint);
+            }
+        }
+    }
+    private void showProcessDetails(int pid,String start){
+        diagnosticSheet(t(R.string.process_details)+" · PID "+pid,"/api/v1/processes/"+pid+"/details?start_time="+encodeSegment(start),(rows,j)->{
+            if(j.getInt("pid")!=pid||!start.equals(j.getString("start_time")))throw new JSONException("identity");
+            detailRow(rows,"PPID",text(j.getString("ppid"),14,TEXT));
+            detailRow(rows,t(R.string.threads),text(j.getString("threads"),14,TEXT));
+            detailRow(rows,t(R.string.uptime),text(duration(number(j,"elapsed_seconds")),14,TEXT));
+            detailRow(rows,t(R.string.memory),text(bytes(number(j,"memory_bytes")),14,TEXT));
+            detailRow(rows,t(R.string.io_read),text(bytes(number(j,"read_bytes")),14,TEXT));
+            detailRow(rows,t(R.string.io_write),text(bytes(number(j,"write_bytes")),14,TEXT));
+            addText(rows,t(R.string.io_note),12,SECONDARY);
+        });
+    }
     private void processSheet(JSONObject p){
         LinearLayout box=sheetBox(p.optString("name",t(R.string.process)));addText(box,"PID "+p.optInt("pid")+" · "+p.optString("user")+" · "+p.optString("state"),14,SECONDARY);gap(box,8);String start=p.optString("start_time");addText(box,t(R.string.start_id,start.length()>24?start.substring(0,24)+"…":start),12,MUTED);gap(box,24);
         addText(box,t(R.string.host_line,hostLabel()),14,MINT);gap(box,12);
+        if(supports("process_details")&&!start.isEmpty()){
+            box.addView(compact(t(R.string.process_details),()->showProcessDetails(p.optInt("pid"),start)),new LinearLayout.LayoutParams(-1,-2));gap(box,12);
+        }
         RadioGroup choices=new RadioGroup(this);int termId=View.generateViewId(),killId=View.generateViewId();RadioButton term=radio(t(R.string.term_option),termId),kill=radio(t(R.string.kill_option),killId);choices.addView(term);choices.addView(kill);choices.check(termId);box.addView(choices);gap(box,16);TextView error=message(box);String blocked=processBlock(p);showMessage(error,blocked,true);
         Button send=button(t(R.string.send_term),true,false,()->{String reason=processBlock(p);if(!reason.isEmpty()){showMessage(error,reason,true);return;}String signal=choices.getCheckedRadioButtonId()==killId?"KILL":"TERM";JSONObject body=json("signal",signal,"start_time",p.optString("start_time"));mutate("/api/v1/processes/"+p.optInt("pid")+"/signal",body,t(R.string.signal_sent,signal),()->{processesFresh=false;if(page==1)loadCurrent();},false);});choices.setOnCheckedChangeListener((g,id)->{boolean danger=id==killId;send.setText(danger?t(R.string.send_kill):t(R.string.send_term));send.setBackground(ripple(danger?RED:MINT,12));});box.addView(send,new LinearLayout.LayoutParams(-1,-2));enabled(send,blocked.isEmpty()&&!busy&&!ApiClient.MUTATING.get());showSheet(box);
     }
@@ -370,14 +558,22 @@ public final class MainActivity extends Activity {
     private String serviceStatus(JSONObject s){String active=s.optString("active_state","unknown"),sub=s.optString("sub_state","unknown");if(active.equals("active"))return sub.equals("running")?t(R.string.status_running):t(R.string.status_active,sub);if(active.equals("inactive"))return t(R.string.status_inactive,sub);if(active.equals("failed"))return t(R.string.status_failed_sub,sub);return active+" · "+sub;}
     private int serviceColor(JSONObject s){String a=s.optString("active_state");return a.equals("active")?MINT:a.equals("failed")?RED:a.equals("inactive")?SECONDARY:WARN;}
     private void serviceSheet(JSONObject s){
-        LinearLayout box=sheetBox(s.optString("name"));addText(box,serviceDesc(s),14,SECONDARY);gap(box,12);addText(box,serviceStatus(s),14,serviceColor(s));gap(box,8);addText(box,"load_state  "+s.optString("load_state")+"\nactive_state  "+s.optString("active_state")+"\nsub_state  "+s.optString("sub_state")+(s.has("unit_file_state")?"\nunit_file_state  "+s.optString("unit_file_state"):""),12,MUTED);gap(box,24);
-        addText(box,t(R.string.host_line,hostLabel()),14,MINT);gap(box,12);
-        Button favorite=compact(isFavorite(s.optString("name"))?t(R.string.unfavorite):t(R.string.favorite_add),()->{toggleFavorite(s.optString("name"));serviceSheet(s);});box.addView(favorite,new LinearLayout.LayoutParams(-1,-2));gap(box,12);
+        String name=s.optString("name");LinearLayout box=sheetBox(name);
+        addText(box,serviceStatus(s),17,serviceColor(s));gap(box,6);addText(box,serviceDesc(s),14,SECONDARY);
+        gap(box,8);addText(box,t(R.string.host_line,hostLabel()),12,SECONDARY);gap(box,16);
+        box.addView(button(t(R.string.view_logs),true,false,()->showLogs(name)),new LinearLayout.LayoutParams(-1,-2));gap(box,8);
+        Button favorite=compact(isFavorite(name)?t(R.string.unfavorite):t(R.string.favorite_add),()->{toggleFavorite(name);serviceSheet(s);});
+        pair(box,favorite,compact(t(R.string.service_controls),()->serviceControls(s)));showSheet(box);
+    }
+    private void serviceControls(JSONObject s){
+        LinearLayout box=sheetBox(s.optString("name"));addText(box,t(R.string.service_controls),16,TEXT);gap(box,8);
+        addText(box,t(R.string.host_line,hostLabel()),14,MINT);gap(box,8);addText(box,serviceStatus(s),14,serviceColor(s));gap(box,12);
         String active=s.optString("active_state");boolean allowed=capability("service_control")&&servicesFresh&&!busy&&!ApiClient.MUTATING.get();
         String[] acts={"start","restart","stop"},labels={t(R.string.action_start),t(R.string.action_restart),t(R.string.action_stop)};
         for(int i=0;i<3;i++){final String action=acts[i],label=labels[i];Button b=button(label,false,action.equals("stop"),()->{if(!capability("service_control")||!servicesFresh){toast(t(R.string.service_stale));return;}confirmService(s,action,label);});enabled(b,allowed&&(i==0?(active.equals("inactive")||active.equals("failed")):active.equals("active")));box.addView(b,new LinearLayout.LayoutParams(-1,-2));gap(box,8);}
         if(!allowed)addText(box,t(R.string.control_unavailable),12,WARN);else if(!active.equals("active")&&!active.equals("inactive")&&!active.equals("failed"))addText(box,t(R.string.state_changing),12,WARN);
-        gap(box,12);Button logs=compact(t(R.string.view_logs),()->{closeSheet();showLogs(s.optString("name"));});box.addView(logs,new LinearLayout.LayoutParams(-1,-2));showSheet(box);
+        divider(box);addText(box,"load_state  "+s.optString("load_state")+"\nactive_state  "+s.optString("active_state")+"\nsub_state  "+s.optString("sub_state")+(s.has("unit_file_state")?"\nunit_file_state  "+s.optString("unit_file_state"):""),12,MUTED);
+        showSheet(box);
     }
     private String servicePath(String name){return "/api/v1/services/"+encodeSegment(name);}
     private static String encodeSegment(String name){try{return URLEncoder.encode(name,"UTF-8").replace("+","%20");}catch(java.io.UnsupportedEncodingException impossible){throw new AssertionError(impossible);}}
@@ -385,15 +581,22 @@ public final class MainActivity extends Activity {
     private void serviceAction(JSONObject s,String action){if(!capability("service_control")||!servicesFresh){toast(t(R.string.service_stale));return;}mutate(servicePath(s.optString("name"))+"/action",json("action",action),t(R.string.service_done),()->{servicesFresh=false;if(page==2)loadCurrent();else if(page==0)openFavorite(s.optString("name"));},false);}
     private void showLogs(String name){
         LinearLayout box=sheetBox(name);addText(box,t(R.string.host_line,hostLabel())+"\n"+t(R.string.logs_note),12,SECONDARY);gap(box,12);
-        TextView info=message(box),count=label(t(R.string.not_loaded));TextView logs=text(t(R.string.loading_logs),12,TEXT);logs.setTypeface(Typeface.MONOSPACE);logs.setTextIsSelectable(true);
+        TextView info=message(box),count=label(t(R.string.not_loaded)),logs=text("",13,TEXT);
+        logs.setTypeface(Typeface.MONOSPACE);logs.setTextIsSelectable(true);logs.setPadding(dp(12),dp(12),dp(12),dp(12));logs.setBackground(shape(BG,10,false));logs.setVisibility(View.GONE);
         final String[] original={""},visible={""};final boolean[] loaded={false};
-        EditText query=search(t(R.string.search_logs), "",q->{});
-        Runnable filter=()->{String q=query.getText().toString();LogFilter.Result r=LogFilter.filter(original[0],q);visible[0]=r.visible;count.setText(t(R.string.log_matches,r.matches,r.lines));logs.setText(visible[0].isEmpty()?t(R.string.no_matching_logs):visible[0]);};watch(query,filter);
-        Runnable fetch=()->{showMessage(info,t(R.string.loading),false);whenIdle(()->read(config,servicePath(name)+"/logs",false,j->{original[0]=j.getString("logs");loaded[0]=true;filter.run();showMessage(info,j.optBoolean("truncated")?t(R.string.logs_truncated):"",false);},e->showMessage(info,e,true)));};
-        box.addView(compact(t(R.string.refresh_logs),fetch),new LinearLayout.LayoutParams(-1,-2));gap(box,8);box.addView(searchRow(query));gap(box,8);box.addView(count);gap(box,12);
-        addText(box,t(R.string.clipboard_warning),12,WARN);
-        box.addView(compact(t(R.string.copy_visible),()->{if(loaded[0])copyLogs(name,visible[0]);}),new LinearLayout.LayoutParams(-1,-2));
-        box.addView(compact(t(R.string.copy_all),()->{if(loaded[0])copyLogs(name,original[0]);}),new LinearLayout.LayoutParams(-1,-2));gap(box,12);box.addView(logs,new LinearLayout.LayoutParams(-1,-2));showSheet(box);expandSheet();fetch.run();
+        EditText query=search(t(R.string.search_logs),"",q->{});box.addView(searchRow(query));gap(box,8);
+        LinearLayout copyOptions=column();Button copyMenu=disclosure(copyOptions,R.string.log_copy_options,R.string.hide_copy_options);
+        Button copyVisible=compact(t(R.string.copy_visible),()->copyLogs(name,visible[0]));
+        Button copyAll=compact(t(R.string.copy_all),()->copyLogs(name,original[0]));enabled(copyVisible,false);enabled(copyAll,false);
+        Runnable filter=()->{
+            if(!loaded[0])return;String q=query.getText().toString();LogFilter.Result r=LogFilter.filter(original[0],q);visible[0]=r.visible;
+            count.setText(t(R.string.log_matches,r.matches,r.lines));logs.setText(!visible[0].isEmpty()?visible[0]:t(original[0].isEmpty()?R.string.no_log_entries:R.string.no_matching_logs));
+            logs.setVisibility(View.VISIBLE);enabled(copyVisible,!visible[0].isEmpty());enabled(copyAll,!original[0].isEmpty());
+        };watch(query,filter);
+        Runnable fetch=()->{showMessage(info,t(R.string.loading_logs),false);whenIdle(()->read(config,servicePath(name)+"/logs",false,j->{original[0]=j.getString("logs");loaded[0]=true;filter.run();showMessage(info,j.optBoolean("truncated")?t(R.string.logs_truncated):"",false);},e->showMessage(info,loaded[0]?t(R.string.error_stale,e):e,true)));};
+        pair(box,compact(t(R.string.refresh_logs),fetch),copyMenu);box.addView(copyOptions);
+        gap(copyOptions,8);addText(copyOptions,t(R.string.clipboard_warning),12,WARN);gap(copyOptions,8);pair(copyOptions,copyVisible,copyAll);
+        gap(box,10);box.addView(count);gap(box,8);box.addView(logs,new LinearLayout.LayoutParams(-1,-2));showSheet(box);expandSheet();fetch.run();
     }
     private void copyLogs(String name,String value){((android.content.ClipboardManager)getSystemService(CLIPBOARD_SERVICE)).setPrimaryClip(ClipData.newPlainText(name,value));toast(t(R.string.copied));}
 
@@ -404,14 +607,18 @@ public final class MainActivity extends Activity {
         public View getView(int position,View convert,android.view.ViewGroup parent){
             Holder h;if(convert==null){h=new Holder();LinearLayout r=largeType()?column():row();r.setMinimumHeight(dp(service?84:80));r.setPadding(0,dp(14),0,dp(14));r.setBackground(ripple(BG,0));LinearLayout names=column();h.title=text("",15,TEXT);h.title.setSingleLine();h.title.setEllipsize(TextUtils.TruncateAt.END);h.detail=text("",12,SECONDARY);h.detail.setMaxLines(2);h.detail.setEllipsize(TextUtils.TruncateAt.END);names.addView(h.title);gap(names,6);names.addView(h.detail);if(largeType())r.addView(names,new LinearLayout.LayoutParams(-1,-2));else weight(r,names);h.value=text("",service?12:16,service?MINT:TEXT);h.value.setGravity(largeType()?Gravity.LEFT:Gravity.RIGHT);h.value.setMaxLines(3);LinearLayout.LayoutParams vp=new LinearLayout.LayoutParams(largeType()?-1:dp(service?110:100),-2);if(!largeType())vp.leftMargin=dp(12);r.addView(h.value,vp);r.setTag(h);convert=r;}else h=(Holder)convert.getTag();
             JSONObject item=items.get(position);h.title.setText(item.optString("name","—"));
-            if(service){h.detail.setText(serviceDesc(item));h.value.setText(serviceStatus(item)+"  ›");h.value.setTextColor(serviceColor(item));}else{h.detail.setText("PID "+item.optInt("pid")+" · "+item.optString("user")+" · "+item.optString("state"));h.value.setText(processCpu?percent(number(item,"cpu_percent"))+"\n"+bytes(number(item,"memory_bytes")):bytes(number(item,"memory_bytes"))+"\n"+percent(number(item,"cpu_percent")));}
+            if(service){h.detail.setText(serviceDesc(item));h.value.setText(serviceStatus(item)+"  ›");h.value.setTextColor(serviceColor(item));}else{h.detail.setText("PID "+item.optInt("pid")+" · "+item.optString("user")+" · "+item.optString("state"));
+                String cpuText=percent(number(item,processSort==ProcessSort.RECENT?"cpu_recent_percent":"cpu_percent"));
+                String memoryText=bytes(number(item,"memory_bytes"));
+                h.value.setText(processSort==ProcessSort.MEMORY?memoryText+"\n"+cpuText:cpuText+"\n"+memoryText);
+            }
             convert.setContentDescription(t(R.string.row_description,item.optString("name"),h.detail.getText(),h.value.getText()));return convert;
         }
     }
     private static final class Holder {TextView title,detail,value;}
 
     private EditText input(String hint,boolean secret){EditText e=new EditText(this);e.setTextColor(TEXT);e.setHintTextColor(MUTED);e.setTextSize(15);e.setHint(hint);e.setSingleLine(true);e.setMinHeight(dp(52));e.setPadding(dp(12),dp(12),dp(12),dp(12));e.setBackground(shape(RAISED,12,false));e.setSaveEnabled(false);e.setImportantForAutofill(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS);e.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING|android.view.inputmethod.EditorInfo.IME_ACTION_NEXT);e.setInputType(secret?android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD:android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);if(secret)e.setTransformationMethod(PasswordTransformationMethod.getInstance());return e;}
-    private void watch(EditText e,Runnable changed){e.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int start,int count,int after){}public void onTextChanged(CharSequence s,int start,int before,int count){changed.run();}public void afterTextChanged(Editable s){}});}
+    private void watch(TextView e,Runnable changed){e.addTextChangedListener(new TextWatcher(){public void beforeTextChanged(CharSequence s,int start,int count,int after){}public void onTextChanged(CharSequence s,int start,int before,int count){changed.run();}public void afterTextChanged(Editable s){}});}
     private void field(LinearLayout box,String title,EditText e){box.addView(label(title));gap(box,8);box.addView(e,new LinearLayout.LayoutParams(-1,-2));gap(box,20);}
     private void secretField(LinearLayout box,String title,EditText e){box.addView(label(title));gap(box,8);LinearLayout r=row();weight(r,e);Button toggle=compact(t(R.string.show),()->{boolean hidden=e.getTransformationMethod()!=null;e.setTransformationMethod(hidden?null:PasswordTransformationMethod.getInstance());e.setSelection(e.length());Button b=(Button)((LinearLayout)e.getParent()).getChildAt(1);b.setText(hidden?t(R.string.hide):t(R.string.show));b.setContentDescription(t(hidden?R.string.hide_field:R.string.show_field,title));});toggle.setContentDescription(t(R.string.show_field,title));LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-2,-2);p.leftMargin=dp(8);r.addView(toggle,p);box.addView(r);gap(box,20);}
     private void buildSettings(){
@@ -573,8 +780,9 @@ public final class MainActivity extends Activity {
         }catch(Exception e){toast(t(R.string.err_favorite));}
     }
     private void renderFavorites(){
-        if(favoritesArea==null)return;favoritesArea.removeAllViews();gap(favoritesArea,20);addText(favoritesArea,t(R.string.favorites_title),15,TEXT);gap(favoritesArea,8);addText(favoritesArea,t(R.string.favorites_note),12,MUTED);gap(favoritesArea,8);
+        if(favoritesArea==null)return;favoritesArea.removeAllViews();gap(favoritesArea,16);addText(favoritesArea,t(R.string.favorites_title),15,TEXT);gap(favoritesArea,6);
         ProfileBook.Profile profile=book.active();if(profile==null||profile.favorites.isEmpty()){addText(favoritesArea,t(R.string.favorites_empty),12,SECONDARY);return;}
+        addText(favoritesArea,t(R.string.favorites_note),12,MUTED);gap(favoritesArea,8);
         for(String name:profile.favorites){favoritesArea.addView(compact(name+"  ›",()->openFavorite(name)),new LinearLayout.LayoutParams(-1,-2));gap(favoritesArea,6);}
     }
     private void openFavorite(String name){

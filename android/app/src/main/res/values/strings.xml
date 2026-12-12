@@ -69,6 +69,20 @@
     <string name="load_value">Load %1$s\n1 / 5 / 15 min</string>
     <string name="memory">Memory</string>
     <string name="disk">Root partition (/)</string>
+    <string name="inspect_cpu">View processes by CPU usage</string>
+    <string name="resource_history">Last hour</string>
+    <string name="history_note">One bar per minute, oldest first. Gaps mean no sample. Network rates require consecutive overview reads. History resets on restart.</string>
+    <string name="history_peak">Peak</string>
+    <string name="process_details">Process details</string>
+    <string name="threads">Threads</string>
+    <string name="io_read">Storage read</string>
+    <string name="io_write">Storage written</string>
+    <string name="io_note">Cumulative I/O since process start. — means unavailable.</string>
+    <string name="cpu_recent">CPU 1s</string>
+    <string name="top_cpu_recent">Top 100 by recent CPU</string>
+    <string name="cpu_recent_note" formatted="false">Samples for about 1 second. 100% = one core. — means no comparable sample.</string>
+    <string name="inspect_memory">View processes by memory</string>
+    <string name="inspect_disk">View mounts</string>
     <string name="resource_alert_title">Server alert: high resource usage</string>
     <string name="resource_alert_item">%1$s %2$s · threshold %3$s</string>
     <string name="resource_alert_note">Alerts and threshold come from the server\'s own monitoring; this phone does not evaluate usage. Updates only while this page is open.</string>
@@ -360,4 +374,10 @@
         <item quantity="other">%1$d files</item>
     </plurals>
     <string name="unit_installed">Installed · %1$s</string>
+    <string name="show_resource_details">Resource details</string>
+    <string name="hide_resource_details">Hide resource details</string>
+    <string name="service_controls">Service controls</string>
+    <string name="log_copy_options">Copy options</string>
+    <string name="hide_copy_options">Hide copy options</string>
+    <string name="no_log_entries">No log entries for this service.</string>
 </resources>

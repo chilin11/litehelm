@@ -66,6 +66,20 @@
     <string name="load_value">負載 %1$s\n1 / 5 / 15 分鐘</string>
     <string name="memory">記憶體</string>
     <string name="disk">根分割區 (/)</string>
+    <string name="inspect_cpu">依 CPU 用量查看程序</string>
+    <string name="resource_history">近一小時</string>
+    <string name="history_note">每分鐘一柱，越往右越新。空白表示缺少樣本。網路速率僅來自連續的概覽讀取。服務重新啟動後歷史清空。</string>
+    <string name="history_peak">峰值</string>
+    <string name="process_details">程序詳情</string>
+    <string name="threads">執行緒數</string>
+    <string name="io_read">磁碟讀取</string>
+    <string name="io_write">磁碟寫入</string>
+    <string name="io_note">讀寫量為程序啟動以來的累計值，— 表示無法取得。</string>
+    <string name="cpu_recent">CPU 1秒</string>
+    <string name="top_cpu_recent">短時 CPU 用量前 100 項</string>
+    <string name="cpu_recent_note" formatted="false">按需取樣約 1 秒，100% 代表一個核心。— 表示沒有可比較的樣本。</string>
+    <string name="inspect_memory">依記憶體用量查看程序</string>
+    <string name="inspect_disk">查看掛載點</string>
     <string name="resource_alert_title">伺服器告警：資源佔用過高</string>
     <string name="resource_alert_item">%1$s %2$s · 閾值 %3$s</string>
     <string name="resource_alert_note">告警與閾值由伺服器監控提供，手機不自行判斷佔用；僅在此頁面開啟時更新。</string>
@@ -352,4 +366,10 @@
         <item quantity="other">%1$d 個檔案</item>
     </plurals>
     <string name="unit_installed">已安裝 · %1$s</string>
+    <string name="show_resource_details">資源詳情</string>
+    <string name="hide_resource_details">收合資源詳情</string>
+    <string name="service_controls">服務管理</string>
+    <string name="log_copy_options">複製選項</string>
+    <string name="hide_copy_options">收合複製選項</string>
+    <string name="no_log_entries">此服務尚無日誌。</string>
 </resources>

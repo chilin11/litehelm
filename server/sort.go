@@ -4,9 +4,18 @@ package main
 
 import "sort"
 
-func sortProcesses(ps []process, cpu bool) {
+func sortProcesses(ps []process, order string) {
 	sort.Slice(ps, func(i, j int) bool {
-		if cpu && ps[i].CPU != ps[j].CPU {
+		if order == "recent" {
+			x, y := ps[i].RecentCPU, ps[j].RecentCPU
+			if (x == nil) != (y == nil) {
+				return x != nil // Unknown sorts below a measured zero.
+			}
+			if x != nil && *x != *y {
+				return *x > *y
+			}
+		}
+		if order == "cpu" && ps[i].CPU != ps[j].CPU {
 			return ps[i].CPU > ps[j].CPU
 		}
 		if ps[i].Memory != ps[j].Memory {
